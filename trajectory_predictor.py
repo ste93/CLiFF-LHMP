@@ -22,6 +22,10 @@ class TrajectoryPredictor:
             sample_radius: float = 1,
             delta_t: int = 1,
             result_file: str,
+            track_result_file: str = None,
+            validate_trajectory: bool = True,
+            idle_threshold: float = 1.0,
+            idle_check_interval: int = 10,
     ):
         self.cliff_map = cliff_map_origin_data
         self.human_traj_data = human_traj_origin_data
@@ -34,12 +38,19 @@ class TrajectoryPredictor:
         self.sample_radius = sample_radius
         self.delta_t = delta_t
         self.result_file = result_file
+        self.track_result_file = track_result_file
+        self.validate_trajectory = validate_trajectory
+        self.idle_threshold = idle_threshold
+        self.idle_check_interval = idle_check_interval
 
     def set_planning_horizon(self):
         ground_truth_time = math.floor(self.human_traj_data[-1,0] - self.human_traj_data[self.start_length + self.observed_tracklet_length,0])
         self.planning_horizon = min(ground_truth_time, self.max_planning_horizon)
 
     def check_human_traj_data(self):
+        if not self.validate_trajectory:
+            self.set_planning_horizon()
+            return True
         if self.person_id == -1:
             return False
         row_num = self.human_traj_data.shape[0]
@@ -48,8 +59,8 @@ class TrajectoryPredictor:
         if (self.human_traj_data[-1,0] - self.human_traj_data[self.start_length + self.observed_tracklet_length,0]) < self.delta_t:
             return False
 
-        idle_threshold = 1
-        idle_check_interval = 10
+        idle_threshold = self.idle_threshold
+        idle_check_interval = self.idle_check_interval
         distance_array = self.human_traj_data[:-idle_check_interval, 1:3] - self.human_traj_data[idle_check_interval:, 1:3]
         distance = np.sqrt(np.power(distance_array[:,0], 2) + np.power(distance_array[:,1], 2))
         if np.any(distance < idle_threshold):
@@ -122,12 +133,19 @@ class TrajectoryPredictor:
             top_k_ADE_by_timestep = round(np.mean(np.min(traj_error_array_for_one_time_index, axis=0)), 3)
             data_row = [self.person_id, round(time_index*self.delta_t, 1), FDE_mean, FDE_min, ADE_mean, ADE_min, top_k_ADE_by_timestep, num_predicted_trajs]
 
+            if len(data_row) != 8:
+                raise ValueError(f"Result row length mismatch: expected 8 values, got {len(data_row)} - {data_row}")
+
             if time_index >= 20:
                 res_FDE = FDE_mean
                 res_ADE = ADE_mean
             with open(self.result_file, "a", encoding="utf-8") as csvfile:
                 writer = csv.writer(csvfile)
                 writer.writerow(data_row)
+            if self.track_result_file:
+                with open(self.track_result_file, "a", encoding="utf-8") as csvfile:
+                    writer = csv.writer(csvfile)
+                    writer.writerow(data_row)
 
         return res_FDE, res_ADE
 
@@ -156,9 +174,32 @@ class TrajectoryPredictor:
 
     def _sample_motion_from_SWGMM_in_cliffmap(self, SWGMM_in_cliffmap):
         SWND = self._sample_component_from_SWGMM(SWGMM_in_cliffmap)
+        mean = np.asarray(SWND[2:4], dtype=float)
 
-        mean = SWND[2:4]
-        cov = [SWND[4:6], SWND[6:8]]
+        # Build covariance matrix from SWND entries and ensure it's symmetric
+        cov_raw = np.asarray([SWND[4:6], SWND[6:8]], dtype=float)
+        cov = (cov_raw + cov_raw.T) / 2.0
+
+        # Ensure positive semi-definite: clip eigenvalues or add jitter until cholesky succeeds
+        def _make_psd(matrix, eps=1e-8, max_tries=5):
+            # Symmetrize again to be safe
+            M = (matrix + matrix.T) / 2.0
+            for i in range(max_tries):
+                try:
+                    # Try Cholesky to check positive-definiteness
+                    np.linalg.cholesky(M)
+                    return M
+                except np.linalg.LinAlgError:
+                    # Add jitter to diagonal progressively
+                    jitter = eps * (10 ** i)
+                    M = M + np.eye(M.shape[0]) * jitter
+            # As a fallback, project onto PSD by clipping eigenvalues
+            vals, vecs = np.linalg.eigh(M)
+            vals_clipped = np.clip(vals, a_min=eps, a_max=None)
+            M_psd = (vecs * vals_clipped) @ vecs.T
+            return (M_psd + M_psd.T) / 2.0
+
+        cov = _make_psd(cov)
 
         sampled_velocity = np.random.multivariate_normal(mean, cov, 1)
         samapled_rho = sampled_velocity[0][1]
@@ -214,8 +255,8 @@ class TrajectoryPredictor:
         if len(near_index_list[0]) == 0:
             return None
         for index in near_index_list[0]:
-            observation_ratio = self.cliff_map[index, 10]
-            if (not max_observation_ratio) or observation_ratio > max_observation_ratio:
+            observation_ratio = self.cliff_map[index, -1]
+            if (max_observation_ratio is None) or observation_ratio > max_observation_ratio:
                 max_observation_ratio = observation_ratio
                 max_observation_ratio_index = index
         

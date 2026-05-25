@@ -15,6 +15,7 @@ class Dataset(Enum):
     ATC = 1
     THOR1 = 2
     THOR3 = 3
+    MADAMA = 4
 
 def cart2pol(x, y):
     rho = np.sqrt(x ** 2 + y ** 2)
@@ -76,9 +77,16 @@ def read_thor_human_traj_data(human_traj_file):
 
 def read_cliff_map_data(cliff_map_file):
     data = pd.read_csv(cliff_map_file, header=None)
-    data.columns = ["x", "y", "motion_angle", "velocity",
-                    "cov1", "cov2", "cov3", "cov4", "weight",
-                    "motion_ratio", "observation_ratio"]
+    if data.shape[1] == 11:
+        data.columns = ["x", "y", "motion_angle", "velocity",
+                        "cov1", "cov2", "cov3", "cov4", "weight",
+                        "motion_ratio", "observation_ratio"]
+    elif data.shape[1] == 10:
+        data.columns = ["x", "y", "motion_angle", "velocity",
+                        "cov1", "cov2", "cov3", "cov4", "weight",
+                        "observation_ratio"]
+    else:
+        raise ValueError(f"Unsupported cliff map format: {data.shape[1]} columns")
 
     return data.to_numpy()
 
